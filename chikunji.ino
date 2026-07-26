@@ -7,7 +7,7 @@
 // --- WiFi & Server Configurations ---
 const char* WIFI_SSID = "THE METHOD ZONE";
 const char* WIFI_PASS = "Chabu321";
-const char* SERVER_URL = "https://machine-learning-transformer-health.onrender.com/api/upload";
+const char* SERVER_URL = "https://chikunji-smart-meter.onrender.com/api/upload";
 
 // --- Hardware Pin Definitions ---
 const int RELAY1_PIN = 18; // Relay 1 (G18)
