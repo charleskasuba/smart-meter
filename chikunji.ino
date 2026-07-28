@@ -1,4 +1,5 @@
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <PZEM004Tv30.h>
 #include <Wire.h>
@@ -6,7 +7,7 @@
 
 // --- WiFi & Server ---
 const char* WIFI_SSID = "THE METHOD ZONE";
-const char* WIFI_PASS = "Chabu321";
+const char* WIFI_PASS = "Chabu321+";
 const char* SERVER_HOST = "smart-meter-foy3.onrender.com";
 const int   SERVER_PORT = 443;
 
