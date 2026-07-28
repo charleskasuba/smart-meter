@@ -1,21 +1,33 @@
 import os
 import json
-import time
 import threading
-from datetime import datetime, timedelta
+from collections import deque
+from datetime import datetime
 from flask import Flask, request, jsonify, render_template_string
 
 app = Flask(__name__)
 
-# In-memory store (last 24 hours of readings)
-readings = []
+# --- State ---
+readings = deque(maxlen=28800)
+commands = deque(maxlen=50)
+esp_status = {
+    "relay1_on": True,
+    "relay2_on": True,
+    "relay3_on": True,
+    "led_normal": True,
+    "led_warning": False,
+    "led_critical": False,
+    "latched_trip": False,
+    "wifi_rssi": 0,
+    "last_seen": None,
+}
 LOCK = threading.Lock()
-MAX_READINGS = 28800  # 3s interval * 28800 = 24 hours
 
-THRESHOLD_WARNING = 6.5
+THRESHOLD_WARNING = 7.0
 THRESHOLD_CRITICAL = 10.0
 
 
+# ─── ESP32 DATA UPLOAD ───
 @app.route("/api/upload", methods=["POST"])
 def upload():
     data = request.get_json(force=True)
@@ -23,29 +35,95 @@ def upload():
         "voltage": data.get("primary_voltage", 0),
         "current": data.get("primary_current", 0),
         "power_kw": data.get("primary_power_kw", 0),
-        "pf": data.get("primary_pf", 0),
+        "energy": data.get("primary_energy", 0),
         "relay3_tripped": data.get("relay3_tripped", False),
+        "relay1_on": data.get("relay1_on", True),
+        "relay2_on": data.get("relay2_on", True),
+        "relay3_on": data.get("relay3_on", True),
+        "led_state": data.get("led_state", "normal"),
+        "latched_trip": data.get("latched_trip", False),
+        "wifi_rssi": data.get("wifi_rssi", 0),
         "timestamp": datetime.utcnow().isoformat(),
     }
     with LOCK:
         readings.append(reading)
-        if len(readings) > MAX_READINGS:
-            readings.pop(0)
+        esp_status["relay1_on"] = reading["relay1_on"]
+        esp_status["relay2_on"] = reading["relay2_on"]
+        esp_status["relay3_on"] = reading["relay3_on"]
+        esp_status["latched_trip"] = reading["latched_trip"]
+        esp_status["wifi_rssi"] = reading["wifi_rssi"]
+        esp_status["last_seen"] = reading["timestamp"]
+        led = reading["led_state"]
+        esp_status["led_normal"] = led == "normal"
+        esp_status["led_warning"] = led == "warning"
+        esp_status["led_critical"] = led == "critical"
     return jsonify({"status": "ok"}), 200
+
+
+# ─── ESP32 STATUS UPDATE ───
+@app.route("/api/status", methods=["POST"])
+def update_status():
+    data = request.get_json(force=True)
+    with LOCK:
+        for key in ["relay1_on", "relay2_on", "relay3_on",
+                     "led_normal", "led_warning", "led_critical",
+                     "latched_trip", "wifi_rssi"]:
+            if key in data:
+                esp_status[key] = data[key]
+        esp_status["last_seen"] = datetime.utcnow().isoformat()
+    return jsonify({"status": "ok"}), 200
+
+
+# ─── ESP32 COMMAND POLL ───
+@app.route("/api/commands", methods=["GET"])
+def get_commands():
+    with LOCK:
+        if commands:
+            cmd = commands.popleft()
+            return jsonify(cmd)
+    return jsonify({"command": "none"}), 200
+
+
+# ─── DASHBOARD COMMANDS ───
+@app.route("/api/command", methods=["POST"])
+def send_command():
+    data = request.get_json(force=True)
+    cmd = data.get("command", "")
+    if cmd == "reset":
+        with LOCK:
+            commands.append({"command": "reset"})
+        return jsonify({"status": "ok", "message": "Reset command queued"})
+    elif cmd == "relay":
+        relay = data.get("relay", 0)
+        state = data.get("state", "on")
+        if relay in [1, 2, 3]:
+            with LOCK:
+                commands.append({"command": "relay", "relay": relay, "state": state})
+            return jsonify({"status": "ok", "message": f"Relay {relay} -> {state}"})
+        return jsonify({"status": "error", "message": "Invalid relay"}), 400
+    return jsonify({"status": "error", "message": "Unknown command"}), 400
 
 
 @app.route("/api/readings", methods=["GET"])
 def get_readings():
     with LOCK:
-        return jsonify(readings[-500:])
+        return jsonify(list(readings)[-500:])
 
 
 @app.route("/api/latest", methods=["GET"])
 def get_latest():
     with LOCK:
         if readings:
-            return jsonify(readings[-1])
-        return jsonify({})
+            r = readings[-1]
+            r["esp_status"] = dict(esp_status)
+            return jsonify(r)
+    return jsonify({})
+
+
+@app.route("/api/esp-status", methods=["GET"])
+def get_esp_status():
+    with LOCK:
+        return jsonify(esp_status)
 
 
 @app.route("/")
@@ -64,54 +142,95 @@ DASHBOARD_HTML = r"""
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-<meta http-equiv="refresh" content="5"/>
 <title>Chikunji Smart Meter</title>
 <style>
   *{margin:0;padding:0;box-sizing:border-box}
   body{font-family:'Segoe UI',system-ui,sans-serif;background:#0f172a;color:#e2e8f0;min-height:100vh}
-  .header{background:linear-gradient(135deg,#1e293b,#0f172a);padding:20px 32px;border-bottom:1px solid #1e293b;display:flex;align-items:center;justify-content:space-between}
-  .header h1{font-size:1.5rem;font-weight:700;color:#f1f5f9}
-  .header .status{font-size:.8rem;padding:4px 12px;border-radius:999px;font-weight:600}
+  .header{background:linear-gradient(135deg,#1e293b,#0f172a);padding:16px 24px;border-bottom:1px solid #1e293b;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}
+  .header h1{font-size:1.4rem;font-weight:700;color:#f1f5f9}
+  .header-right{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+  .status{font-size:.75rem;padding:4px 12px;border-radius:999px;font-weight:600}
   .status-ok{background:#064e3b;color:#34d399}
   .status-warn{background:#78350f;color:#fbbf24}
   .status-crit{background:#7f1d1d;color:#f87171}
-  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:20px;padding:24px 32px}
-  .card{background:#1e293b;border-radius:12px;padding:24px;border:1px solid #334155;position:relative;overflow:hidden}
+  .status-off{background:#374151;color:#9ca3af}
+  .reset-btn{background:#dc2626;color:#fff;border:none;padding:8px 20px;border-radius:8px;font-weight:600;cursor:pointer;font-size:.85rem;transition:background .2s}
+  .reset-btn:hover{background:#b91c1c}
+  .reset-btn:active{background:#991b1b;transform:scale(.97)}
+  .section-title{padding:12px 24px 4px;font-size:.75rem;text-transform:uppercase;letter-spacing:.1em;color:#64748b;font-weight:600}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;padding:12px 24px}
+  .card{background:#1e293b;border-radius:12px;padding:20px;border:1px solid #334155;position:relative;overflow:hidden}
   .card::before{content:'';position:absolute;top:0;left:0;right:0;height:3px}
   .card.voltage::before{background:linear-gradient(90deg,#3b82f6,#60a5fa)}
   .card.current::before{background:linear-gradient(90deg,#f59e0b,#fbbf24)}
   .card.power::before{background:linear-gradient(90deg,#8b5cf6,#a78bfa)}
-  .card.pf::before{background:linear-gradient(90deg,#10b981,#34d399)}
-  .card.relay::before{background:linear-gradient(90deg,#ef4444,#f87171)}
-  .card .label{font-size:.75rem;text-transform:uppercase;letter-spacing:.08em;color:#94a3b8;margin-bottom:8px}
-  .card .value{font-size:2rem;font-weight:700;color:#f1f5f9}
-  .card .unit{font-size:.85rem;color:#64748b;margin-left:4px;font-weight:400}
-  .card .sub{font-size:.8rem;color:#64748b;margin-top:6px}
-  .relay-ok{color:#34d399!important}
-  .relay-trip{color:#f87171!important}
-  .chart-section{padding:0 32px 24px}
-  .chart-box{background:#1e293b;border-radius:12px;border:1px solid #334155;padding:20px}
-  .chart-box h3{font-size:.9rem;color:#94a3b8;margin-bottom:12px;text-transform:uppercase;letter-spacing:.05em}
-  canvas{width:100%!important;height:200px!important}
-  .table-section{padding:0 32px 32px}
+  .card.energy::before{background:linear-gradient(90deg,#06b6d4,#22d3ee)}
+  .card .label{font-size:.7rem;text-transform:uppercase;letter-spacing:.08em;color:#94a3b8;margin-bottom:6px}
+  .card .value{font-size:1.8rem;font-weight:700;color:#f1f5f9}
+  .card .unit{font-size:.8rem;color:#64748b;margin-left:2px;font-weight:400}
+  .card .sub{font-size:.75rem;color:#64748b;margin-top:4px}
+
+  .led-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;padding:8px 24px}
+  .led-card{background:#1e293b;border-radius:10px;padding:14px 16px;border:1px solid #334155;text-align:center}
+  .led-dot{width:18px;height:18px;border-radius:50%;margin:0 auto 8px;border:2px solid #475569}
+  .led-dot.on-green{background:#22c55e;box-shadow:0 0 12px #22c55e88;border-color:#22c55e}
+  .led-dot.on-yellow{background:#eab308;box-shadow:0 0 12px #eab30888;border-color:#eab308}
+  .led-dot.on-red{background:#ef4444;box-shadow:0 0 12px #ef444488;border-color:#ef4444}
+  .led-dot.off{background:#374151;border-color:#4b5563}
+  .led-label{font-size:.7rem;text-transform:uppercase;letter-spacing:.05em;color:#94a3b8}
+  .led-desc{font-size:.65rem;color:#64748b;margin-top:3px}
+
+  .controls-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px;padding:8px 24px 16px}
+  .relay-ctrl{background:#1e293b;border-radius:12px;padding:20px;border:1px solid #334155}
+  .relay-ctrl .relay-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
+  .relay-ctrl .relay-name{font-weight:600;font-size:.95rem;color:#f1f5f9}
+  .relay-ctrl .relay-status{font-size:.75rem;padding:3px 10px;border-radius:999px;font-weight:600}
+  .relay-ctrl .relay-desc{font-size:.75rem;color:#64748b;margin-bottom:12px}
+  .relay-ctrl .relay-info{font-size:.7rem;color:#94a3b8;margin-bottom:10px;padding:8px;background:#0f172a;border-radius:6px}
+  .toggle-group{display:flex;gap:8px}
+  .toggle-btn{flex:1;padding:10px;border:none;border-radius:8px;font-weight:600;cursor:pointer;font-size:.85rem;transition:all .2s;border:2px solid transparent}
+  .toggle-btn.on{background:#064e3b;color:#34d399;border-color:#065f46}
+  .toggle-btn.on:hover{background:#047857}
+  .toggle-btn.off{background:#374151;color:#9ca3af;border-color:#4b5563}
+  .toggle-btn.off:hover{background:#4b5563}
+  .toggle-btn.sent{opacity:.6;pointer-events:none}
+
+  .wifi-info{font-size:.7rem;color:#64748b;text-align:center;padding:4px 24px}
+
+  .chart-section{padding:8px 24px 16px}
+  .chart-box{background:#1e293b;border-radius:12px;border:1px solid #334155;padding:16px}
+  .chart-box h3{font-size:.8rem;color:#94a3b8;margin-bottom:10px;text-transform:uppercase;letter-spacing:.05em}
+  canvas{width:100%!important;height:180px!important}
+
+  .table-section{padding:0 24px 24px}
   .table-box{background:#1e293b;border-radius:12px;border:1px solid #334155;overflow:hidden}
-  .table-box h3{font-size:.9rem;color:#94a3b8;padding:16px 20px;text-transform:uppercase;letter-spacing:.05em;border-bottom:1px solid #334155}
+  .table-box h3{font-size:.8rem;color:#94a3b8;padding:14px 16px;text-transform:uppercase;letter-spacing:.05em;border-bottom:1px solid #334155}
   table{width:100%;border-collapse:collapse}
-  th{text-align:left;padding:10px 20px;font-size:.7rem;text-transform:uppercase;letter-spacing:.08em;color:#64748b;border-bottom:1px solid #334155}
-  td{padding:10px 20px;font-size:.85rem;color:#cbd5e1;border-bottom:1px solid #1e293b}
+  th{text-align:left;padding:8px 16px;font-size:.65rem;text-transform:uppercase;letter-spacing:.08em;color:#64748b;border-bottom:1px solid #334155}
+  td{padding:8px 16px;font-size:.8rem;color:#cbd5e1;border-bottom:1px solid #1e293b}
   tr:hover td{background:#334155}
-  .alert-bar{padding:12px 32px;font-weight:600;text-align:center;display:none}
-  .alert-bar.warn{display:block;background:#78350f;color:#fbbf24}
-  .alert-bar.crit{display:block;background:#7f1d1d;color:#f87171}
-  @media(max-width:600px){.grid{grid-template-columns:1fr 1fr;padding:16px}.card .value{font-size:1.4rem}}
+
+  .alert-bar{padding:10px 24px;font-weight:600;text-align:center;font-size:.85rem}
+  .alert-bar.warn{background:#78350f;color:#fbbf24}
+  .alert-bar.crit{background:#7f1d1d;color:#f87171}
+  .alert-bar.trip{background:#7f1d1d;color:#f87171;border-bottom:1px solid #991b1b}
+
+  @media(max-width:600px){.grid{grid-template-columns:1fr 1fr;padding:12px}.card .value{font-size:1.3rem}.led-grid{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
+
 <div class="header">
   <h1>Chikunji Smart Meter</h1>
-  <span id="statusBadge" class="status status-ok">ONLINE</span>
+  <div class="header-right">
+    <span id="statusBadge" class="status status-off">OFFLINE</span>
+    <button class="reset-btn" onclick="sendReset()">Reset System</button>
+  </div>
 </div>
-<div id="alertBar" class="alert-bar"></div>
+
+<div id="alertBar" class="alert-bar" style="display:none"></div>
+
+<div class="section-title">Power Readings</div>
 <div class="grid">
   <div class="card voltage">
     <div class="label">Voltage</div>
@@ -121,28 +240,84 @@ DASHBOARD_HTML = r"""
   <div class="card current">
     <div class="label">Current</div>
     <div class="value" id="current">--<span class="unit">A</span></div>
-    <div class="sub" id="currentSub">Normal (&lt;6.5A)</div>
+    <div class="sub" id="currentSub">--</div>
   </div>
   <div class="card power">
     <div class="label">Power</div>
     <div class="value" id="power">--<span class="unit">kW</span></div>
     <div class="sub">Real-time load</div>
   </div>
-  <div class="card pf">
-    <div class="label">Power Factor</div>
-    <div class="value" id="pf">--</div>
-    <div class="sub" id="pfSub">--</div>
-  </div>
-  <div class="card relay">
-    <div class="label">Relay 3 (Load)</div>
-    <div class="value" id="relay">--</div>
-    <div class="sub" id="relaySub">--</div>
+  <div class="card energy">
+    <div class="label">Energy</div>
+    <div class="value" id="energy">--<span class="unit">kWh</span></div>
+    <div class="sub">Total consumed</div>
   </div>
 </div>
 
+<div class="section-title">LED Indicators (from ESP32)</div>
+<div class="led-grid">
+  <div class="led-card">
+    <div class="led-dot" id="ledGreen"></div>
+    <div class="led-label">Normal</div>
+    <div class="led-desc">&lt; 7.0A</div>
+  </div>
+  <div class="led-card">
+    <div class="led-dot" id="ledYellow"></div>
+    <div class="led-label">Warning</div>
+    <div class="led-desc">7.0A &ndash; 10.0A</div>
+  </div>
+  <div class="led-card">
+    <div class="led-dot" id="ledRed"></div>
+    <div class="led-label">Critical</div>
+    <div class="led-desc">&gt; 10.0A</div>
+  </div>
+</div>
+
+<div class="section-title">Relay Controls</div>
+<div class="controls-grid">
+  <div class="relay-ctrl">
+    <div class="relay-header">
+      <span class="relay-name">IN1 &mdash; Critical Loads</span>
+      <span class="relay-status" id="r1Badge">--</span>
+    </div>
+    <div class="relay-desc">Essential circuits (fridge, security, lights)</div>
+    <div class="relay-info">Auto: Always ON. Can be toggled manually.</div>
+    <div class="toggle-group">
+      <button class="toggle-btn" id="r1On" onclick="setRelay(1,'on')">Turn ON</button>
+      <button class="toggle-btn" id="r1Off" onclick="setRelay(1,'off')">Turn OFF</button>
+    </div>
+  </div>
+  <div class="relay-ctrl">
+    <div class="relay-header">
+      <span class="relay-name">IN2 &mdash; Partial Loads</span>
+      <span class="relay-status" id="r2Badge">--</span>
+    </div>
+    <div class="relay-desc">Important circuits (outlets, fans)</div>
+    <div class="relay-info">Auto: Always ON. Can be toggled manually.</div>
+    <div class="toggle-group">
+      <button class="toggle-btn" id="r2On" onclick="setRelay(2,'on')">Turn ON</button>
+      <button class="toggle-btn" id="r2Off" onclick="setRelay(2,'off')">Turn OFF</button>
+    </div>
+  </div>
+  <div class="relay-ctrl">
+    <div class="relay-header">
+      <span class="relay-name">IN3 &mdash; Non-Essential</span>
+      <span class="relay-status" id="r3Badge">--</span>
+    </div>
+    <div class="relay-desc">Flexible loads (AC, heater). Auto-disconnects at &gt;10A.</div>
+    <div class="relay-info">Auto: Disconnects on overcurrent. Can be reset.</div>
+    <div class="toggle-group">
+      <button class="toggle-btn" id="r3On" onclick="setRelay(3,'on')">Turn ON</button>
+      <button class="toggle-btn" id="r3Off" onclick="setRelay(3,'off')">Turn OFF</button>
+    </div>
+  </div>
+</div>
+
+<div class="wifi-info" id="wifiInfo">WiFi RSSI: --</div>
+
 <div class="chart-section">
   <div class="chart-box">
-    <h3>Recent Readings</h3>
+    <h3>Current Trend</h3>
     <canvas id="chart"></canvas>
   </div>
 </div>
@@ -151,13 +326,16 @@ DASHBOARD_HTML = r"""
   <div class="table-box">
     <h3>Reading History</h3>
     <table>
-      <thead><tr><th>Time (UTC)</th><th>Voltage</th><th>Current</th><th>Power</th><th>PF</th><th>Relay</th></tr></thead>
+      <thead><tr><th>Time (UTC)</th><th>V</th><th>I</th><th>P (kW)</th><th>Energy</th><th>IN1</th><th>IN2</th><th>IN3</th><th>LED</th></tr></thead>
       <tbody id="historyBody"></tbody>
     </table>
   </div>
 </div>
 
 <script>
+const WARN=7.0, CRIT=10.0;
+let lastData=null;
+
 async function fetchData(){
   try{
     const [latestRes, readingsRes] = await Promise.all([
@@ -166,67 +344,123 @@ async function fetchData(){
     ]);
     const latest = await latestRes.json();
     const readings = await readingsRes.json();
-    updateDashboard(latest);
+    if(latest && latest.voltage!==undefined){
+      lastData=latest;
+      updateDashboard(latest);
+    }
     updateTable(readings);
-    drawChart(readings.slice(-60));
-  }catch(e){console.error(e)}
+    drawChart(readings.slice(-80));
+  }catch(e){console.error('Fetch error:',e)}
 }
 
 function updateDashboard(d){
-  if(!d||!d.voltage&&d.voltage!==0){return}
   document.getElementById('voltage').innerHTML=d.voltage.toFixed(1)+'<span class="unit">V</span>';
   document.getElementById('current').innerHTML=d.current.toFixed(2)+'<span class="unit">A</span>';
   document.getElementById('power').innerHTML=d.power_kw.toFixed(3)+'<span class="unit">kW</span>';
-  document.getElementById('pf').textContent=d.pf.toFixed(2);
+  document.getElementById('energy').innerHTML=d.energy.toFixed(2)+'<span class="unit">kWh</span>';
 
-  let pfSub=document.getElementById('pfSub');
-  pfSub.textContent=d.pf>=0.9?'Good':'Poor power factor';
-
-  let curSub=document.getElementById('currentSub');
-  let alertBar=document.getElementById('alertBar');
+  let es=d.esp_status||{};
   let badge=document.getElementById('statusBadge');
-  let relayEl=document.getElementById('relay');
-  let relaySub=document.getElementById('relaySub');
+  let alertBar=document.getElementById('alertBar');
+  let curSub=document.getElementById('currentSub');
 
-  if(d.relay3_tripped){
-    relayEl.innerHTML='TRIPPED';
-    relayEl.className='value relay-trip';
-    relaySub.textContent='Overcurrent protection active';
-  }else{
-    relayEl.innerHTML='ACTIVE';
-    relayEl.className='value relay-ok';
-    relaySub.textContent='Load connected';
-  }
+  // LED indicators
+  let lg=document.getElementById('ledGreen');
+  let ly=document.getElementById('ledYellow');
+  let lr=document.getElementById('ledRed');
+  lg.className='led-dot '+(es.led_normal?'on-green':'off');
+  ly.className='led-dot '+(es.led_warning?'on-yellow':'off');
+  lr.className='led-dot '+(es.led_critical?'on-red':'off');
 
-  if(d.current>=10){
-    curSub.textContent='CRITICAL - Relay tripped!';
+  // Status & alerts
+  if(d.latched_trip||es.latched_trip){
+    alertBar.style.display='block';
+    alertBar.className='alert-bar trip';
+    alertBar.textContent='TRIP: Overcurrent protection active (>10A). IN3 disconnected. Press Reset to restore.';
+    badge.className='status status-crit';
+    badge.textContent='TRIPPED';
+    curSub.textContent='CRITICAL - Latched trip active';
+  }else if(d.current>=CRIT){
+    alertBar.style.display='block';
     alertBar.className='alert-bar crit';
-    alertBar.textContent='CRITICAL: Overcurrent detected (&ge;10A). Load disconnected.';
+    alertBar.textContent='CRITICAL: Current >= 10.0A. Non-essential loads disconnected.';
     badge.className='status status-crit';
     badge.textContent='CRITICAL';
-  }else if(d.current>=6.5){
-    curSub.textContent='WARNING - High load';
+    curSub.textContent='CRITICAL threshold exceeded';
+  }else if(d.current>=WARN){
+    alertBar.style.display='block';
     alertBar.className='alert-bar warn';
-    alertBar.textContent='WARNING: High current detected (&ge;6.5A).';
+    alertBar.textContent='WARNING: High current detected (>= 7.0A). Monitor load.';
     badge.className='status status-warn';
     badge.textContent='WARNING';
+    curSub.textContent='Warning range (7-10A)';
   }else{
-    curSub.textContent='Normal (<6.5A)';
-    alertBar.className='alert-bar';
     alertBar.style.display='none';
     badge.className='status status-ok';
     badge.textContent='ONLINE';
+    curSub.textContent='Normal (< 7.0A)';
   }
+
+  // Relay badges + toggle highlights
+  updateRelayUI(1,es.relay1_on);
+  updateRelayUI(2,es.relay2_on);
+  updateRelayUI(3,es.relay3_on);
+
+  // WiFi
+  document.getElementById('wifiInfo').textContent='WiFi RSSI: '+(es.wifi_rssi||0)+' dBm | Last seen: '+(es.last_seen?new Date(es.last_seen).toLocaleTimeString():'--');
+}
+
+function updateRelayUI(num,on){
+  let badge=document.getElementById('r'+num+'Badge');
+  let onBtn=document.getElementById('r'+num+'On');
+  let offBtn=document.getElementById('r'+num+'Off');
+  if(on){
+    badge.textContent='ON';
+    badge.className='relay-status';
+    badge.style.background='#064e3b';badge.style.color='#34d399';
+    onBtn.className='toggle-btn on';
+    offBtn.className='toggle-btn off';
+  }else{
+    badge.textContent='OFF';
+    badge.className='relay-status';
+    badge.style.background='#7f1d1d';badge.style.color='#f87171';
+    onBtn.className='toggle-btn off';
+    offBtn.className='toggle-btn off';offBtn.className='toggle-btn on';
+  }
+}
+
+async function setRelay(num,state){
+  let btn=document.getElementById('r'+num+(state==='on'?'On':'Off'));
+  btn.classList.add('sent');
+  try{
+    await fetch('/api/command',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({command:'relay',relay:num,state:state})
+    });
+  }catch(e){console.error(e)}
+  setTimeout(()=>{btn.classList.remove('sent');fetchData();},2000);
+}
+
+async function sendReset(){
+  if(!confirm('Reset the system? This will clear the trip and restore all relays to default ON.'))return;
+  try{
+    await fetch('/api/command',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({command:'reset'})
+    });
+    setTimeout(fetchData,1500);
+  }catch(e){console.error(e)}
 }
 
 function updateTable(data){
   let body=document.getElementById('historyBody');
   body.innerHTML='';
-  let rows=data.slice().reverse().slice(0,30);
-  rows.forEach(r=>{
+  data.slice().reverse().slice(0,25).forEach(r=>{
     let tr=document.createElement('tr');
     let t=new Date(r.timestamp);
-    tr.innerHTML='<td>'+t.toLocaleString()+'</td><td>'+r.voltage.toFixed(1)+' V</td><td>'+r.current.toFixed(3)+' A</td><td>'+r.power_kw.toFixed(3)+' kW</td><td>'+r.pf.toFixed(2)+'</td><td>'+(r.relay3_tripped?'TRIPPED':'ACTIVE')+'</td>';
+    tr.innerHTML='<td>'+t.toLocaleTimeString()+'</td><td>'+r.voltage.toFixed(1)+'</td><td>'+r.current.toFixed(2)+'</td><td>'+r.power_kw.toFixed(3)+'</td><td>'+r.energy.toFixed(2)+'</td><td>'+(r.relay1_on?'ON':'OFF')+'</td><td>'+(r.relay2_on?'ON':'OFF')+'</td><td>'+(r.relay3_on?'ON':'OFF')+'</td><td>'+(r.led_state||'--')+'</td>';
     body.appendChild(tr);
   });
 }
@@ -234,59 +468,31 @@ function updateTable(data){
 function drawChart(data){
   let canvas=document.getElementById('chart');
   let ctx=canvas.getContext('2d');
-  let W=canvas.width=canvas.parentElement.clientWidth-40;
-  let H=canvas.height=200;
+  let W=canvas.width=canvas.parentElement.clientWidth-32;
+  let H=canvas.height=180;
   ctx.clearRect(0,0,W,H);
-
-  if(!data.length){ctx.fillStyle='#64748b';ctx.font='14px sans-serif';ctx.fillText('No data yet',W/2-30,H/2);return}
-
-  let maxI=Math.max(...data.map(d=>d.current),10);
+  if(!data.length){ctx.fillStyle='#64748b';ctx.font='13px sans-serif';ctx.fillText('Waiting for ESP32 data...',W/2-70,H/2);return}
+  let maxI=Math.max(...data.map(d=>d.current),CRIT+2);
   let step=W/(data.length-1||1);
 
-  // Draw grid
-  ctx.strokeStyle='#334155';
-  ctx.lineWidth=0.5;
-  for(let i=0;i<=4;i++){
-    let y=H-i*(H/4);
-    ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();
-    ctx.fillStyle='#64748b';ctx.font='10px sans-serif';
-    ctx.fillText((maxI*i/4).toFixed(1)+'A',2,y-3);
-  }
+  ctx.strokeStyle='#334155';ctx.lineWidth=.5;
+  for(let i=0;i<=4;i++){let y=H-i*(H/4);ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();ctx.fillStyle='#64748b';ctx.font='10px sans-serif';ctx.fillText((maxI*i/4).toFixed(1)+'A',2,y-3)}
 
-  // Warning threshold line
-  let warnY=H-(CURRENT_WARNING/maxI)*H;
-  ctx.strokeStyle='#fbbf24';ctx.lineWidth=1;ctx.setLineDash([5,5]);
-  ctx.beginPath();ctx.moveTo(0,warnY);ctx.lineTo(W,warnY);ctx.stroke();
-  ctx.setLineDash([]);
+  let warnY=H-(WARN/maxI)*H;
+  ctx.strokeStyle='#eab308';ctx.lineWidth=1;ctx.setLineDash([4,4]);ctx.beginPath();ctx.moveTo(0,warnY);ctx.lineTo(W,warnY);ctx.stroke();ctx.setLineDash([]);
 
-  // Critical threshold line
-  let critY=H-(CURRENT_CRITICAL/maxI)*H;
-  ctx.strokeStyle='#f87171';ctx.lineWidth=1;ctx.setLineDash([5,5]);
-  ctx.beginPath();ctx.moveTo(0,critY);ctx.lineTo(W,critY);ctx.stroke();
-  ctx.setLineDash([]);
+  let critY=H-(CRIT/maxI)*H;
+  ctx.strokeStyle='#ef4444';ctx.lineWidth=1;ctx.setLineDash([4,4]);ctx.beginPath();ctx.moveTo(0,critY);ctx.lineTo(W,critY);ctx.stroke();ctx.setLineDash([]);
 
-  // Draw current line
-  ctx.beginPath();
-  ctx.strokeStyle='#fbbf24';ctx.lineWidth=2;
-  data.forEach((d,i)=>{
-    let x=i*step;
-    let y=H-(d.current/maxI)*H;
-    i===0?ctx.moveTo(x,y):ctx.lineTo(x,y);
-  });
+  ctx.beginPath();ctx.strokeStyle='#fbbf24';ctx.lineWidth=2;
+  data.forEach((d,i)=>{let x=i*step,y=H-(d.current/maxI)*H;i===0?ctx.moveTo(x,y):ctx.lineTo(x,y)});
   ctx.stroke();
-
-  // Fill
   ctx.lineTo((data.length-1)*step,H);ctx.lineTo(0,H);ctx.closePath();
-  let grad=ctx.createLinearGradient(0,0,0,H);
-  grad.addColorStop(0,'rgba(251,191,36,0.3)');grad.addColorStop(1,'rgba(251,191,36,0)');
-  ctx.fillStyle=grad;ctx.fill();
+  let g=ctx.createLinearGradient(0,0,0,H);g.addColorStop(0,'rgba(251,191,36,.25)');g.addColorStop(1,'rgba(251,191,36,0)');ctx.fillStyle=g;ctx.fill();
 }
 
-const CURRENT_WARNING=6.5;
-const CURRENT_CRITICAL=10;
-
 fetchData();
-setInterval(fetchData,5000);
+setInterval(fetchData,3000);
 </script>
 </body>
 </html>
