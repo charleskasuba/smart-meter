@@ -7,7 +7,7 @@
 // --- WiFi & Server ---
 const char* WIFI_SSID = "THE METHOD ZONE";
 const char* WIFI_PASS = "Chabu321";
-const char* SERVER_HOST = "chikunji-smart-meter.onrender.com";
+const char* SERVER_HOST = "smart-meter-foy3.onrender.com";
 const int   SERVER_PORT = 443;
 
 // --- Hardware Pins ---

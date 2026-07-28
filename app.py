@@ -164,7 +164,14 @@ DASHBOARD_HTML = r"""
   .card.voltage::before{background:linear-gradient(90deg,#3b82f6,#60a5fa)}
   .card.current::before{background:linear-gradient(90deg,#f59e0b,#fbbf24)}
   .card.power::before{background:linear-gradient(90deg,#8b5cf6,#a78bfa)}
-  .card.energy::before{background:linear-gradient(90deg,#06b6d4,#22d3ee)}
+  .card.status-card::before{background:linear-gradient(90deg,#10b981,#34d399)}
+  .card.status-card.trip::before{background:linear-gradient(90deg,#ef4444,#f87171)}
+  .card.status-card.warn::before{background:linear-gradient(90deg,#f59e0b,#fbbf24)}
+  .status-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:8px}
+  .status-item{display:flex;justify-content:space-between;font-size:.72rem;padding:4px 8px;background:#0f172a;border-radius:5px}
+  .status-item .slabel{color:#64748b}
+  .status-item .sval{font-weight:600}
+  .sval.on{color:#34d399}.sval.off{color:#f87171}.sval.warn{color:#fbbf24}
   .card .label{font-size:.7rem;text-transform:uppercase;letter-spacing:.08em;color:#94a3b8;margin-bottom:6px}
   .card .value{font-size:1.8rem;font-weight:700;color:#f1f5f9}
   .card .unit{font-size:.8rem;color:#64748b;margin-left:2px;font-weight:400}
@@ -247,10 +254,16 @@ DASHBOARD_HTML = r"""
     <div class="value" id="power">--<span class="unit">kW</span></div>
     <div class="sub">Real-time load</div>
   </div>
-  <div class="card energy">
-    <div class="label">Energy</div>
-    <div class="value" id="energy">--<span class="unit">kWh</span></div>
-    <div class="sub">Total consumed</div>
+  <div class="card status-card" id="statusCard">
+    <div class="label">System Status</div>
+    <div class="value" id="sysState">--</div>
+    <div class="sub" id="sysSub">Waiting for data</div>
+    <div class="status-grid">
+      <div class="status-item"><span class="slabel">IN1</span><span class="sval" id="sR1">--</span></div>
+      <div class="status-item"><span class="slabel">IN2</span><span class="sval" id="sR2">--</span></div>
+      <div class="status-item"><span class="slabel">IN3</span><span class="sval" id="sR3">--</span></div>
+      <div class="status-item"><span class="slabel">Trip</span><span class="sval" id="sTrip">--</span></div>
+    </div>
   </div>
 </div>
 
@@ -357,7 +370,6 @@ function updateDashboard(d){
   document.getElementById('voltage').innerHTML=d.voltage.toFixed(1)+'<span class="unit">V</span>';
   document.getElementById('current').innerHTML=d.current.toFixed(2)+'<span class="unit">A</span>';
   document.getElementById('power').innerHTML=d.power_kw.toFixed(3)+'<span class="unit">kW</span>';
-  document.getElementById('energy').innerHTML=d.energy.toFixed(2)+'<span class="unit">kWh</span>';
 
   let es=d.esp_status||{};
   let badge=document.getElementById('statusBadge');
@@ -372,6 +384,21 @@ function updateDashboard(d){
   ly.className='led-dot '+(es.led_warning?'on-yellow':'off');
   lr.className='led-dot '+(es.led_critical?'on-red':'off');
 
+  // System status card
+  let sysCard=document.getElementById('statusCard');
+  let sysState=document.getElementById('sysState');
+  let sysSub=document.getElementById('sysSub');
+  let sR1=document.getElementById('sR1');
+  let sR2=document.getElementById('sR2');
+  let sR3=document.getElementById('sR3');
+  let sTrip=document.getElementById('sTrip');
+
+  sR1.textContent=es.relay1_on?'ON':'OFF';sR1.className='sval '+(es.relay1_on?'on':'off');
+  sR2.textContent=es.relay2_on?'ON':'OFF';sR2.className='sval '+(es.relay2_on?'on':'off');
+  sR3.textContent=es.relay3_on?'ON':'OFF';sR3.className='sval '+(es.relay3_on?'on':'off');
+  sTrip.textContent=d.latched_trip||es.latched_trip?'YES':'NO';
+  sTrip.className='sval '+(d.latched_trip||es.latched_trip?'off':'on');
+
   // Status & alerts
   if(d.latched_trip||es.latched_trip){
     alertBar.style.display='block';
@@ -380,6 +407,9 @@ function updateDashboard(d){
     badge.className='status status-crit';
     badge.textContent='TRIPPED';
     curSub.textContent='CRITICAL - Latched trip active';
+    sysState.textContent='TRIPPED';sysState.style.color='#f87171';
+    sysSub.textContent='Overcurrent trip active';
+    sysCard.className='card status-card trip';
   }else if(d.current>=CRIT){
     alertBar.style.display='block';
     alertBar.className='alert-bar crit';
@@ -387,6 +417,9 @@ function updateDashboard(d){
     badge.className='status status-crit';
     badge.textContent='CRITICAL';
     curSub.textContent='CRITICAL threshold exceeded';
+    sysState.textContent='CRITICAL';sysState.style.color='#f87171';
+    sysSub.textContent='Overcurrent detected';
+    sysCard.className='card status-card trip';
   }else if(d.current>=WARN){
     alertBar.style.display='block';
     alertBar.className='alert-bar warn';
@@ -394,11 +427,17 @@ function updateDashboard(d){
     badge.className='status status-warn';
     badge.textContent='WARNING';
     curSub.textContent='Warning range (7-10A)';
+    sysState.textContent='WARNING';sysState.style.color='#fbbf24';
+    sysSub.textContent='High load detected';
+    sysCard.className='card status-card warn';
   }else{
     alertBar.style.display='none';
     badge.className='status status-ok';
     badge.textContent='ONLINE';
     curSub.textContent='Normal (< 7.0A)';
+    sysState.textContent='NORMAL';sysState.style.color='#34d399';
+    sysSub.textContent='All systems operational';
+    sysCard.className='card status-card';
   }
 
   // Relay badges + toggle highlights
