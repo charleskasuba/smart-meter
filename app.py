@@ -13,10 +13,6 @@ commands = deque(maxlen=50)
 esp_status = {
     "relay1_on": True,
     "relay2_on": True,
-    "relay3_on": True,
-    "led_normal": True,
-    "led_warning": False,
-    "led_critical": False,
     "latched_trip": False,
     "wifi_rssi": 0,
     "last_seen": None,
@@ -36,11 +32,8 @@ def upload():
         "current": data.get("primary_current", 0),
         "power_kw": data.get("primary_power_kw", 0),
         "energy": data.get("primary_energy", 0),
-        "relay3_tripped": data.get("relay3_tripped", False),
         "relay1_on": data.get("relay1_on", True),
         "relay2_on": data.get("relay2_on", True),
-        "relay3_on": data.get("relay3_on", True),
-        "led_state": data.get("led_state", "normal"),
         "latched_trip": data.get("latched_trip", False),
         "wifi_rssi": data.get("wifi_rssi", 0),
         "timestamp": datetime.utcnow().isoformat(),
@@ -49,14 +42,9 @@ def upload():
         readings.append(reading)
         esp_status["relay1_on"] = reading["relay1_on"]
         esp_status["relay2_on"] = reading["relay2_on"]
-        esp_status["relay3_on"] = reading["relay3_on"]
         esp_status["latched_trip"] = reading["latched_trip"]
         esp_status["wifi_rssi"] = reading["wifi_rssi"]
         esp_status["last_seen"] = reading["timestamp"]
-        led = reading["led_state"]
-        esp_status["led_normal"] = led == "normal"
-        esp_status["led_warning"] = led == "warning"
-        esp_status["led_critical"] = led == "critical"
     return jsonify({"status": "ok"}), 200
 
 
@@ -65,9 +53,7 @@ def upload():
 def update_status():
     data = request.get_json(force=True)
     with LOCK:
-        for key in ["relay1_on", "relay2_on", "relay3_on",
-                     "led_normal", "led_warning", "led_critical",
-                     "latched_trip", "wifi_rssi"]:
+        for key in ["relay1_on", "relay2_on", "latched_trip", "wifi_rssi"]:
             if key in data:
                 esp_status[key] = data[key]
         esp_status["last_seen"] = datetime.utcnow().isoformat()
@@ -96,7 +82,7 @@ def send_command():
     elif cmd == "relay":
         relay = data.get("relay", 0)
         state = data.get("state", "on")
-        if relay in [1, 2, 3]:
+        if relay in [1, 2]:
             with LOCK:
                 commands.append({"command": "relay", "relay": relay, "state": state})
             return jsonify({"status": "ok", "message": f"Relay {relay} -> {state}"})
@@ -142,7 +128,7 @@ DASHBOARD_HTML = r"""
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-<title>Chikunji Smart Meter</title>
+<title>Smart Adapter</title>
 <style>
   *{margin:0;padding:0;box-sizing:border-box}
   body{font-family:'Segoe UI',system-ui,sans-serif;background:#0f172a;color:#e2e8f0;min-height:100vh}
@@ -167,7 +153,7 @@ DASHBOARD_HTML = r"""
   .card.status-card::before{background:linear-gradient(90deg,#10b981,#34d399)}
   .card.status-card.trip::before{background:linear-gradient(90deg,#ef4444,#f87171)}
   .card.status-card.warn::before{background:linear-gradient(90deg,#f59e0b,#fbbf24)}
-  .status-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:8px}
+  .status-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:8px}
   .status-item{display:flex;justify-content:space-between;font-size:.72rem;padding:4px 8px;background:#0f172a;border-radius:5px}
   .status-item .slabel{color:#64748b}
   .status-item .sval{font-weight:600}
@@ -176,16 +162,6 @@ DASHBOARD_HTML = r"""
   .card .value{font-size:1.8rem;font-weight:700;color:#f1f5f9}
   .card .unit{font-size:.8rem;color:#64748b;margin-left:2px;font-weight:400}
   .card .sub{font-size:.75rem;color:#64748b;margin-top:4px}
-
-  .led-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;padding:8px 24px}
-  .led-card{background:#1e293b;border-radius:10px;padding:14px 16px;border:1px solid #334155;text-align:center}
-  .led-dot{width:18px;height:18px;border-radius:50%;margin:0 auto 8px;border:2px solid #475569}
-  .led-dot.on-green{background:#22c55e;box-shadow:0 0 12px #22c55e88;border-color:#22c55e}
-  .led-dot.on-yellow{background:#eab308;box-shadow:0 0 12px #eab30888;border-color:#eab308}
-  .led-dot.on-red{background:#ef4444;box-shadow:0 0 12px #ef444488;border-color:#ef4444}
-  .led-dot.off{background:#374151;border-color:#4b5563}
-  .led-label{font-size:.7rem;text-transform:uppercase;letter-spacing:.05em;color:#94a3b8}
-  .led-desc{font-size:.65rem;color:#64748b;margin-top:3px}
 
   .controls-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px;padding:8px 24px 16px}
   .relay-ctrl{background:#1e293b;border-radius:12px;padding:20px;border:1px solid #334155}
@@ -222,13 +198,13 @@ DASHBOARD_HTML = r"""
   .alert-bar.crit{background:#7f1d1d;color:#f87171}
   .alert-bar.trip{background:#7f1d1d;color:#f87171;border-bottom:1px solid #991b1b}
 
-  @media(max-width:600px){.grid{grid-template-columns:1fr 1fr;padding:12px}.card .value{font-size:1.3rem}.led-grid{grid-template-columns:1fr}}
+  @media(max-width:600px){.grid{grid-template-columns:1fr 1fr;padding:12px}.card .value{font-size:1.3rem}}
 </style>
 </head>
 <body>
 
 <div class="header">
-  <h1>Chikunji Smart Meter</h1>
+  <h1>Smart Adapter</h1>
   <div class="header-right">
     <span id="statusBadge" class="status status-off">OFFLINE</span>
     <button class="reset-btn" onclick="sendReset()">Reset System</button>
@@ -259,30 +235,10 @@ DASHBOARD_HTML = r"""
     <div class="value" id="sysState">--</div>
     <div class="sub" id="sysSub">Waiting for data</div>
     <div class="status-grid">
-      <div class="status-item"><span class="slabel">IN1</span><span class="sval" id="sR1">--</span></div>
-      <div class="status-item"><span class="slabel">IN2</span><span class="sval" id="sR2">--</span></div>
-      <div class="status-item"><span class="slabel">IN3</span><span class="sval" id="sR3">--</span></div>
+      <div class="status-item"><span class="slabel">Non-Ess</span><span class="sval" id="sR1">--</span></div>
+      <div class="status-item"><span class="slabel">Essent</span><span class="sval" id="sR2">--</span></div>
       <div class="status-item"><span class="slabel">Trip</span><span class="sval" id="sTrip">--</span></div>
     </div>
-  </div>
-</div>
-
-<div class="section-title">LED Indicators (from ESP32)</div>
-<div class="led-grid">
-  <div class="led-card">
-    <div class="led-dot" id="ledGreen"></div>
-    <div class="led-label">Normal</div>
-    <div class="led-desc">&lt; 7.0A</div>
-  </div>
-  <div class="led-card">
-    <div class="led-dot" id="ledYellow"></div>
-    <div class="led-label">Warning</div>
-    <div class="led-desc">7.0A &ndash; 10.0A</div>
-  </div>
-  <div class="led-card">
-    <div class="led-dot" id="ledRed"></div>
-    <div class="led-label">Critical</div>
-    <div class="led-desc">&gt; 10.0A</div>
   </div>
 </div>
 
@@ -290,11 +246,11 @@ DASHBOARD_HTML = r"""
 <div class="controls-grid">
   <div class="relay-ctrl">
     <div class="relay-header">
-      <span class="relay-name">IN1 &mdash; Critical Loads</span>
+      <span class="relay-name">R1 &mdash; Non-Essential Loads</span>
       <span class="relay-status" id="r1Badge">--</span>
     </div>
-    <div class="relay-desc">Essential circuits (fridge, security, lights)</div>
-    <div class="relay-info">Auto: Always ON. Can be toggled manually.</div>
+    <div class="relay-desc">Flexible loads (AC, heater). Auto-disconnects at &gt;10A.</div>
+    <div class="relay-info">Auto: Trips on overcurrent. Can be toggled manually.</div>
     <div class="toggle-group">
       <button class="toggle-btn" id="r1On" onclick="setRelay(1,'on')">Turn ON</button>
       <button class="toggle-btn" id="r1Off" onclick="setRelay(1,'off')">Turn OFF</button>
@@ -302,26 +258,14 @@ DASHBOARD_HTML = r"""
   </div>
   <div class="relay-ctrl">
     <div class="relay-header">
-      <span class="relay-name">IN2 &mdash; Partial Loads</span>
+      <span class="relay-name">R2 &mdash; Essential Loads</span>
       <span class="relay-status" id="r2Badge">--</span>
     </div>
-    <div class="relay-desc">Important circuits (outlets, fans)</div>
+    <div class="relay-desc">Essential circuits (fridge, security, lights)</div>
     <div class="relay-info">Auto: Always ON. Can be toggled manually.</div>
     <div class="toggle-group">
       <button class="toggle-btn" id="r2On" onclick="setRelay(2,'on')">Turn ON</button>
       <button class="toggle-btn" id="r2Off" onclick="setRelay(2,'off')">Turn OFF</button>
-    </div>
-  </div>
-  <div class="relay-ctrl">
-    <div class="relay-header">
-      <span class="relay-name">IN3 &mdash; Non-Essential</span>
-      <span class="relay-status" id="r3Badge">--</span>
-    </div>
-    <div class="relay-desc">Flexible loads (AC, heater). Auto-disconnects at &gt;10A.</div>
-    <div class="relay-info">Auto: Disconnects on overcurrent. Can be reset.</div>
-    <div class="toggle-group">
-      <button class="toggle-btn" id="r3On" onclick="setRelay(3,'on')">Turn ON</button>
-      <button class="toggle-btn" id="r3Off" onclick="setRelay(3,'off')">Turn OFF</button>
     </div>
   </div>
 </div>
@@ -339,7 +283,7 @@ DASHBOARD_HTML = r"""
   <div class="table-box">
     <h3>Reading History</h3>
     <table>
-      <thead><tr><th>Time (UTC)</th><th>V</th><th>I</th><th>P (kW)</th><th>Energy</th><th>IN1</th><th>IN2</th><th>IN3</th><th>LED</th></tr></thead>
+      <thead><tr><th>Time (UTC)</th><th>V</th><th>I</th><th>P (kW)</th><th>Energy</th><th>R1 Non-Ess</th><th>R2 Ess</th><th>Trip</th></tr></thead>
       <tbody id="historyBody"></tbody>
     </table>
   </div>
@@ -376,26 +320,16 @@ function updateDashboard(d){
   let alertBar=document.getElementById('alertBar');
   let curSub=document.getElementById('currentSub');
 
-  // LED indicators
-  let lg=document.getElementById('ledGreen');
-  let ly=document.getElementById('ledYellow');
-  let lr=document.getElementById('ledRed');
-  lg.className='led-dot '+(es.led_normal?'on-green':'off');
-  ly.className='led-dot '+(es.led_warning?'on-yellow':'off');
-  lr.className='led-dot '+(es.led_critical?'on-red':'off');
-
   // System status card
   let sysCard=document.getElementById('statusCard');
   let sysState=document.getElementById('sysState');
   let sysSub=document.getElementById('sysSub');
   let sR1=document.getElementById('sR1');
   let sR2=document.getElementById('sR2');
-  let sR3=document.getElementById('sR3');
   let sTrip=document.getElementById('sTrip');
 
   sR1.textContent=es.relay1_on?'ON':'OFF';sR1.className='sval '+(es.relay1_on?'on':'off');
   sR2.textContent=es.relay2_on?'ON':'OFF';sR2.className='sval '+(es.relay2_on?'on':'off');
-  sR3.textContent=es.relay3_on?'ON':'OFF';sR3.className='sval '+(es.relay3_on?'on':'off');
   sTrip.textContent=d.latched_trip||es.latched_trip?'YES':'NO';
   sTrip.className='sval '+(d.latched_trip||es.latched_trip?'off':'on');
 
@@ -403,7 +337,7 @@ function updateDashboard(d){
   if(d.latched_trip||es.latched_trip){
     alertBar.style.display='block';
     alertBar.className='alert-bar trip';
-    alertBar.textContent='TRIP: Overcurrent protection active (>10A). IN3 disconnected. Press Reset to restore.';
+    alertBar.textContent='TRIP: Overcurrent protection active (>10A). Non-essential load disconnected. Press Reset to restore.';
     badge.className='status status-crit';
     badge.textContent='TRIPPED';
     curSub.textContent='CRITICAL - Latched trip active';
@@ -413,7 +347,7 @@ function updateDashboard(d){
   }else if(d.current>=CRIT){
     alertBar.style.display='block';
     alertBar.className='alert-bar crit';
-    alertBar.textContent='CRITICAL: Current >= 10.0A. Non-essential loads disconnected.';
+    alertBar.textContent='CRITICAL: Current >= 10.0A. Non-essential load disconnected.';
     badge.className='status status-crit';
     badge.textContent='CRITICAL';
     curSub.textContent='CRITICAL threshold exceeded';
@@ -443,7 +377,6 @@ function updateDashboard(d){
   // Relay badges + toggle highlights
   updateRelayUI(1,es.relay1_on);
   updateRelayUI(2,es.relay2_on);
-  updateRelayUI(3,es.relay3_on);
 
   // WiFi
   document.getElementById('wifiInfo').textContent='WiFi RSSI: '+(es.wifi_rssi||0)+' dBm | Last seen: '+(es.last_seen?new Date(es.last_seen).toLocaleTimeString():'--');
@@ -499,7 +432,7 @@ function updateTable(data){
   data.slice().reverse().slice(0,25).forEach(r=>{
     let tr=document.createElement('tr');
     let t=new Date(r.timestamp);
-    tr.innerHTML='<td>'+t.toLocaleTimeString()+'</td><td>'+r.voltage.toFixed(1)+'</td><td>'+r.current.toFixed(2)+'</td><td>'+r.power_kw.toFixed(3)+'</td><td>'+r.energy.toFixed(2)+'</td><td>'+(r.relay1_on?'ON':'OFF')+'</td><td>'+(r.relay2_on?'ON':'OFF')+'</td><td>'+(r.relay3_on?'ON':'OFF')+'</td><td>'+(r.led_state||'--')+'</td>';
+    tr.innerHTML='<td>'+t.toLocaleTimeString()+'</td><td>'+r.voltage.toFixed(1)+'</td><td>'+r.current.toFixed(2)+'</td><td>'+r.power_kw.toFixed(3)+'</td><td>'+r.energy.toFixed(2)+'</td><td>'+(r.relay1_on?'ON':'OFF')+'</td><td>'+(r.relay2_on?'ON':'OFF')+'</td><td>'+(r.latched_trip?'YES':'NO')+'</td>';
     body.appendChild(tr);
   });
 }
