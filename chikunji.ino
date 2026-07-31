@@ -46,13 +46,28 @@ const unsigned long PAGE_INTERVAL     = 4000;  // switch LCD display every 4s
 
 int currentPage = 0; // 0 = V & I, 1 = P & Relay Status
 
-// ─── HELPERS ───
+// ─── IMPROVED HTTPS HELPERS (STRIPS HEADERS & CHUNKS) ───
+
+String parseResponseBody(String response) {
+  int bodyIdx = response.indexOf("\r\n\r\n");
+  if (bodyIdx == -1) return response;
+  
+  String body = response.substring(bodyIdx + 4);
+  
+  // Clean off chunked encoding bytes if present (e.g., "13\r\n{"command"...}")
+  int firstBrace = body.indexOf('{');
+  int lastBrace  = body.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    return body.substring(firstBrace, lastBrace + 1);
+  }
+  
+  return body;
+}
 
 String httpsPost(const char* path, String& json) {
   WiFiClientSecure client;
   client.setInsecure();
   if (!client.connect(SERVER_HOST, SERVER_PORT)) {
-    Serial.println("HTTPS connect failed");
     return "";
   }
   String req = "POST " + String(path) + " HTTP/1.1\r\n"
@@ -69,7 +84,7 @@ String httpsPost(const char* path, String& json) {
   String response = "";
   while (client.available()) response += client.readStringUntil('\n');
   client.stop();
-  return response;
+  return parseResponseBody(response);
 }
 
 String httpsGet(const char* path) {
@@ -89,9 +104,7 @@ String httpsGet(const char* path) {
   while (client.available()) response += client.readStringUntil('\n');
   client.stop();
 
-  int bodyIdx = response.indexOf("\r\n\r\n");
-  if (bodyIdx > 0) return response.substring(bodyIdx + 4);
-  return response;
+  return parseResponseBody(response);
 }
 
 // ─── SETUP ───
@@ -141,11 +154,11 @@ void loop() {
   if (now - lastCmdPoll >= CMD_POLL_INTERVAL && WiFi.status() == WL_CONNECTED) {
     lastCmdPoll = now;
 
-    String resp = httpsGet("/api/commands");
-    if (resp.length() > 0) {
-      Serial.println("CMD received: " + resp);
+    String jsonBody = httpsGet("/api/commands");
+    if (jsonBody.length() > 0 && jsonBody != "{\"command\":\"none\"}") {
+      Serial.println("CMD JSON: " + jsonBody);
 
-      if (resp.indexOf("\"reset\"") > 0) {
+      if (jsonBody.indexOf("\"reset\"") > 0) {
         Serial.println(">>> RESET COMMAND RECEIVED");
         latchedTrip = false;
         relay1_auto = true;
@@ -153,15 +166,15 @@ void loop() {
         relay1_manual_on = true;
         relay2_manual_on = true;
       }
-      else if (resp.indexOf("\"relay\"") > 0) {
+      else if (jsonBody.indexOf("\"relay\"") > 0) {
         int relayNum = 0;
         int stateOn = -1;
 
-        if (resp.indexOf("\"relay\":1") > 0) relayNum = 1;
-        else if (resp.indexOf("\"relay\":2") > 0) relayNum = 2;
+        if (jsonBody.indexOf("\"relay\":1") > 0) relayNum = 1;
+        else if (jsonBody.indexOf("\"relay\":2") > 0) relayNum = 2;
 
-        if (resp.indexOf("\"on\"") > 0) stateOn = 1;
-        else if (resp.indexOf("\"off\"") > 0) stateOn = 0;
+        if (jsonBody.indexOf("\"on\"") > 0) stateOn = 1;
+        else if (jsonBody.indexOf("\"off\"") > 0) stateOn = 0;
 
         if (relayNum > 0 && stateOn >= 0) {
           Serial.printf(">>> RELAY %d -> %s\n", relayNum, stateOn ? "ON" : "OFF");
@@ -183,19 +196,17 @@ void loop() {
   p_energy  = isnan(raw_e) ? 0.0 : raw_e;
 
   // ─── AUTO-TRIP LOGIC ───
-  // Non-Essential Load (Relay 1) trips on high current
   if (p_current > CURRENT_CRITICAL_MIN && relay1_auto) {
     latchedTrip = true;
   }
 
-  // Relay active-low / active-high calculation
   bool r1on = relay1_auto ? !latchedTrip : relay1_manual_on; // Non-Essential
   bool r2on = relay2_auto ? true         : relay2_manual_on; // Essential
 
   digitalWrite(RELAY_NON_ESSENTIAL_PIN, r1on ? LOW : HIGH);
   digitalWrite(RELAY_ESSENTIAL_PIN,     r2on ? LOW : HIGH);
 
-  // ─── LCD DISPLAY (16x2 - Swaps Page Every 4s) ───
+  // ─── LCD DISPLAY (16x2) ───
   if (now - lastPageSwitch >= PAGE_INTERVAL) {
     lastPageSwitch = now;
     currentPage = (currentPage + 1) % 2;
@@ -205,7 +216,6 @@ void loop() {
   char lineBuf[17];
 
   if (currentPage == 0) {
-    // PAGE 1: VOLTAGE & CURRENT
     snprintf(lineBuf, sizeof(lineBuf), "V: %5.1f V      ", p_voltage);
     lcd.setCursor(0, 0); lcd.print(lineBuf);
 
@@ -213,7 +223,6 @@ void loop() {
     lcd.setCursor(0, 1); lcd.print(lineBuf);
 
   } else {
-    // PAGE 2: POWER & RELAY STATUS
     snprintf(lineBuf, sizeof(lineBuf), "P: %5.1f W      ", p_power);
     lcd.setCursor(0, 0); lcd.print(lineBuf);
 
@@ -241,10 +250,7 @@ void loop() {
         "\"wifi_rssi\":" + String(WiFi.RSSI()) +
         "}";
 
-      String resp = httpsPost("/api/upload", json);
-      if (resp.length() > 0) {
-        Serial.printf("API [%d]: %s\n", resp.indexOf("200") > 0 ? 200 : 0, resp.substring(0, 80).c_str());
-      }
+      httpsPost("/api/upload", json);
 
       String statusJson = "{"
         "\"relay1_on\":" + String(r1on ? "true" : "false") + ","

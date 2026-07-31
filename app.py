@@ -1,11 +1,19 @@
 import os
 import json
+import secrets
+import functools
 import threading
 from collections import deque
 from datetime import datetime
-from flask import Flask, request, jsonify, render_template_string
+from flask import (Flask, request, jsonify, render_template_string,
+                   session, redirect, url_for, flash, make_response)
 
 app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY", "dev-secret-key-change-me")
+
+# --- Login Credentials (set via environment variables) ---
+USERNAME = os.environ.get("DASH_USER", "admin")
+PASSWORD = os.environ.get("DASH_PASS", "admin123")
 
 # --- State ---
 readings = deque(maxlen=28800)
@@ -21,6 +29,16 @@ LOCK = threading.Lock()
 
 THRESHOLD_WARNING = 7.0
 THRESHOLD_CRITICAL = 10.0
+
+
+# ─── AUTH ───
+def login_required(view):
+    @functools.wraps(view)
+    def wrapped(*args, **kwargs):
+        if not session.get("logged_in"):
+            return redirect(url_for("login"))
+        return view(*args, **kwargs)
+    return wrapped
 
 
 # ─── ESP32 DATA UPLOAD ───
@@ -72,6 +90,7 @@ def get_commands():
 
 # ─── DASHBOARD COMMANDS ───
 @app.route("/api/command", methods=["POST"])
+@login_required
 def send_command():
     data = request.get_json(force=True)
     cmd = data.get("command", "")
@@ -91,12 +110,14 @@ def send_command():
 
 
 @app.route("/api/readings", methods=["GET"])
+@login_required
 def get_readings():
     with LOCK:
         return jsonify(list(readings)[-500:])
 
 
 @app.route("/api/latest", methods=["GET"])
+@login_required
 def get_latest():
     with LOCK:
         if readings:
@@ -107,12 +128,35 @@ def get_latest():
 
 
 @app.route("/api/esp-status", methods=["GET"])
+@login_required
 def get_esp_status():
     with LOCK:
         return jsonify(esp_status)
 
 
+# ─── LOGIN / LOGOUT ROUTES ───
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        user = request.form.get("username", "")
+        pw = request.form.get("password", "")
+        if user == USERNAME and pw == PASSWORD:
+            session["logged_in"] = True
+            return redirect(url_for("dashboard"))
+        flash("Invalid username or password")
+    if session.get("logged_in"):
+        return redirect(url_for("dashboard"))
+    return render_template_string(LOGIN_HTML)
+
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+
 @app.route("/")
+@login_required
 def dashboard():
     return render_template_string(DASHBOARD_HTML)
 
@@ -120,6 +164,50 @@ def dashboard():
 @app.route("/health")
 def health():
     return jsonify({"status": "healthy"})
+
+
+LOGIN_HTML = r"""
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Smart Adapter - Login</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{font-family:'Segoe UI',system-ui,sans-serif;background:#0f172a;color:#e2e8f0;min-height:100vh;display:flex;align-items:center;justify-content:center}
+  .login-box{background:#1e293b;border-radius:14px;padding:40px 36px;border:1px solid #334155;width:100%;max-width:360px;box-shadow:0 20px 50px rgba(0,0,0,.4)}
+  .login-box h1{font-size:1.4rem;font-weight:700;color:#f1f5f9;margin-bottom:6px;text-align:center}
+  .login-box .tag{font-size:.8rem;color:#64748b;text-align:center;margin-bottom:24px}
+  .login-box form{display:flex;flex-direction:column;gap:14px}
+  .login-box label{font-size:.7rem;text-transform:uppercase;letter-spacing:.08em;color:#94a3b8}
+  .login-box input{background:#0f172a;border:1px solid #334155;border-radius:8px;padding:12px;color:#e2e8f0;font-size:.9rem;outline:none}
+  .login-box input:focus{border-color:#3b82f6}
+  .login-btn{background:#3b82f6;color:#fff;border:none;border-radius:8px;padding:12px;font-size:.9rem;font-weight:600;cursor:pointer;transition:background .2s}
+  .login-btn:hover{background:#2563eb}
+  .error{background:#7f1d1d;color:#f87171;padding:10px;border-radius:8px;font-size:.8rem;text-align:center}
+</style>
+</head>
+<body>
+<div class="login-box">
+  <h1>Smart Adapter</h1>
+  <div class="tag">Sign in to view the dashboard</div>
+  {% with messages = get_flashed_messages() %}
+    {% if messages %}
+      <div class="error">{{ messages[0] }}</div>
+    {% endif %}
+  {% endwith %}
+  <form method="POST" action="/login">
+    <label for="username">Username</label>
+    <input type="text" id="username" name="username" required autofocus autocomplete="username"/>
+    <label for="password">Password</label>
+    <input type="password" id="password" name="password" required autocomplete="current-password"/>
+    <button type="submit" class="login-btn">Sign In</button>
+  </form>
+</div>
+</body>
+</html>
+"""
 
 
 DASHBOARD_HTML = r"""
@@ -143,6 +231,8 @@ DASHBOARD_HTML = r"""
   .reset-btn{background:#dc2626;color:#fff;border:none;padding:8px 20px;border-radius:8px;font-weight:600;cursor:pointer;font-size:.85rem;transition:background .2s}
   .reset-btn:hover{background:#b91c1c}
   .reset-btn:active{background:#991b1b;transform:scale(.97)}
+  .logout-btn{background:#374151;color:#cbd5e1;text-decoration:none;padding:8px 16px;border-radius:8px;font-weight:600;font-size:.85rem;transition:background .2s}
+  .logout-btn:hover{background:#4b5563}
   .section-title{padding:12px 24px 4px;font-size:.75rem;text-transform:uppercase;letter-spacing:.1em;color:#64748b;font-weight:600}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;padding:12px 24px}
   .card{background:#1e293b;border-radius:12px;padding:20px;border:1px solid #334155;position:relative;overflow:hidden}
@@ -208,6 +298,7 @@ DASHBOARD_HTML = r"""
   <div class="header-right">
     <span id="statusBadge" class="status status-off">OFFLINE</span>
     <button class="reset-btn" onclick="sendReset()">Reset System</button>
+    <a class="logout-btn" href="/logout">Logout</a>
   </div>
 </div>
 
