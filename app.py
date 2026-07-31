@@ -11,9 +11,9 @@ from flask import (Flask, request, jsonify, render_template_string,
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "dev-secret-key-change-me")
 
-# --- Login Credentials (set via environment variables) ---
-USERNAME = os.environ.get("DASH_USER", "admin")
-PASSWORD = os.environ.get("DASH_PASS", "admin123")
+# --- Login Credentials ---
+USERNAME = "admin"
+PASSWORD = "chikunji123"
 
 # --- State ---
 readings = deque(maxlen=28800)

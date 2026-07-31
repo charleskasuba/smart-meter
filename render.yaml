@@ -8,9 +8,5 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: "3.11"
-      - key: DASH_USER
-        sync: false
-      - key: DASH_PASS
-        sync: false
       - key: SECRET_KEY
         generateValue: true
